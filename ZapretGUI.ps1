@@ -16,6 +16,7 @@
 #  1.9.2: служба ждёт BFE при загрузке и сама перезапускается при сбое
 #  1.10: антидетект-браузеры (Octo, Dolphin, Linken Sphere, AdsPower и др.) всегда в обходе
 #  1.11: в том же блоке FACEIT (faceit.com, faceit-cdn.net) — для Беларуси и провайдеров, где его режут
+#  1.12: поддержка zapret 2.0 (ядро zapret2, winws2.exe, Lua, режим YouTube WS); 1.x работает как раньше
 # ============================================================
 param(
     [switch]$TestParse,
@@ -24,7 +25,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.11.0'
+$script:AppVersion = '1.12.0'
 $script:SelfPath   = $PSCommandPath
 $script:AppRepoApi = 'https://api.github.com/repos/MassimoUniverse/zapret-control/releases/latest'
 $script:AppRepoUrl = 'https://github.com/MassimoUniverse/zapret-control'
@@ -73,12 +74,17 @@ if (-not $TestParse -and -not $TestUI) {
 # имя папки, которую заводим сами, если ставим zapret с нуля
 $script:HomeFolderName = 'Zapret Control'
 
+# Папка zapret: 1.x — bin\winws.exe, 2.0 — bin\winws2.exe
+function Test-ZapretFolder([string]$dir) {
+    return ((Test-Path -LiteralPath (Join-Path $dir 'bin\winws.exe')) -or (Test-Path -LiteralPath (Join-Path $dir 'bin\winws2.exe')))
+}
+
 function Find-ZapretRoot {
     if ($RootOverride) { return $RootOverride }
     $candidates = @()
     try {
         $img = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -ErrorAction Stop).ImagePath
-        if ($img -match '"?([^"]*?winws\.exe)') {
+        if ($img -match '"?([^"]*?winws2?\.exe)') {
             $candidates += (Split-Path (Split-Path $Matches[1] -Parent) -Parent)
         }
     } catch {}
@@ -99,7 +105,7 @@ function Find-ZapretRoot {
         } catch {}
     }
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path (Join-Path $c 'bin\winws.exe'))) { return $c }
+        if ($c -and (Test-ZapretFolder $c)) { return $c }
     }
     return $null
 }
@@ -130,8 +136,8 @@ function Apply-Customizations([string]$targetRoot) {
     Get-ChildItem -LiteralPath $targetRoot -Filter 'general*.bat' -ErrorAction SilentlyContinue | ForEach-Object {
         $raw = Get-Content -LiteralPath $_.FullName -Raw
         $orig = $raw
-        $raw = $raw -replace '(--filter-tcp=%GameFilterTCP%) --ipset="%LISTS%ipset-all\.txt"', '$1 --ipset="%LISTS%ipset-game.txt"'
-        $raw = $raw -replace '(--filter-udp=%GameFilterUDP%) --ipset="%LISTS%ipset-all\.txt"', '$1 --ipset="%LISTS%ipset-game.txt"'
+        # 1.x: правило в одну строку. 2.0: «--filter-udp=%GameFilterUDP% ^», затем «--ipset="…ipset-all.txt" ^» на следующей
+        $raw = $raw -replace '(--filter-(?:tcp|udp)=%GameFilter(?:TCP|UDP)%(?:[ \t]*\^?[ \t]*\r?\n)?[ \t]*)--ipset="%LISTS%ipset-all\.txt"', '$1--ipset="%LISTS%ipset-game.txt"'
         if ($raw -ne $orig) { [System.IO.File]::WriteAllText($_.FullName, $raw, $enc); $changed++ }
     }
     return $changed
@@ -240,10 +246,10 @@ function Install-ZapretFresh {
         $ex = Join-Path $tmp 'ex'
         Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
         $newRoot = Get-ChildItem -LiteralPath $ex -Directory -ErrorAction SilentlyContinue |
-                   Where-Object { Test-Path (Join-Path $_.FullName 'bin\winws.exe') } |
+                   Where-Object { (Test-Path (Join-Path $_.FullName 'bin\winws.exe')) -or (Test-Path (Join-Path $_.FullName 'bin\winws2.exe')) } |
                    Select-Object -First 1 -ExpandProperty FullName
         if (-not $newRoot) {
-            if (Test-Path (Join-Path $ex 'bin\winws.exe')) { $newRoot = $ex } else { throw 'В архиве не найден bin\winws.exe' }
+            if ((Test-Path (Join-Path $ex 'bin\winws.exe')) -or (Test-Path (Join-Path $ex 'bin\winws2.exe'))) { $newRoot = $ex } else { throw 'В архиве не найден bin\winws.exe / winws2.exe' }
         }
         Apply-Customizations $newRoot | Out-Null
         Ensure-DefaultLists $newRoot
@@ -333,28 +339,92 @@ function Save-AppSettings([hashtable]$s) {
 
 # ---------- Core logic ----------
 
-function Get-GameFilter {
-    $f = Join-Path $script:Utils 'game_filter.enabled'
-    if (-not (Test-Path $f)) {
-        return @{ TCP='12'; UDP='12'; Both='12'; Mode='off' }
+# ---------- Движок: zapret 1.x (winws.exe) и 2.0 (winws2.exe, ядро zapret2) ----------
+# Эти функции не зависят от $script:-переменных (корень передаётся параметром) и целиком копируются в фоновые
+# задачи (BgPrelude): служба ставится одной и той же сборкой и из окна, и при обновлении zapret.
+
+# utils\game_filter.enabled. 1.x: одно слово (all/tcp/udp). 2.0 (service.bat): строки «mode=all», «tcp=диапазон»,
+# «udp=диапазон», голые «all»/«tcp»/«udp» тоже понимает. Разбираем как service.bat 2.0 — он понимает оба формата.
+function Read-GameFilterAt([string]$root) {
+    $f = Join-Path $root 'utils\game_filter.enabled'
+    if (-not (Test-Path -LiteralPath $f)) { return @{ TCP='12'; UDP='12'; Both='12'; Mode='off'; TcpRange='1024-65535'; UdpRange='1024-65535' } }
+    $mode = 'disabled'; $tcpR = '1024-65535'; $udpR = '1024-65535'
+    foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
+        $k, $v = ([string]$l).Trim() -split '=', 2
+        if (-not $k) { continue }
+        switch ($k.ToLower()) {
+            'mode' { if ($v) { $mode = $v.Trim().ToLower() } }
+            'all'  { $mode = 'all' }
+            'udp'  { if ($v) { if ($v.Trim() -match '^\d+(-\d+)?(,\d+(-\d+)?)*$') { $udpR = $v.Trim() } } else { $mode = 'udp' } }
+            'tcp'  { if ($v) { if ($v.Trim() -match '^\d+(-\d+)?(,\d+(-\d+)?)*$') { $tcpR = $v.Trim() } } else { $mode = 'tcp' } }
+            default { if ($k -match '^(?i)enabled$') { $mode = 'udp' } }   # совсем старый флаг 1.x — «включён» = UDP
+        }
     }
-    $mode = ''
-    $raw = Get-Content -LiteralPath $f -TotalCount 1 -ErrorAction SilentlyContinue
-    if ($raw) { $mode = $raw.Trim() }
-    switch -Regex ($mode) {
-        '^(?i)all$' { return @{ TCP='1024-65535'; UDP='1024-65535'; Both='1024-65535'; Mode='all' } }
-        '^(?i)tcp$' { return @{ TCP='1024-65535'; UDP='12';         Both='1024-65535'; Mode='tcp' } }
-        default     { return @{ TCP='12';         UDP='1024-65535'; Both='1024-65535'; Mode='udp' } }
+    switch ($mode) {
+        'all'   { return @{ TCP=$tcpR; UDP=$udpR; Both=$tcpR; Mode='all'; TcpRange=$tcpR; UdpRange=$udpR } }
+        'tcp'   { return @{ TCP=$tcpR; UDP='12';  Both=$tcpR; Mode='tcp'; TcpRange=$tcpR; UdpRange=$udpR } }
+        'udp'   { return @{ TCP='12';  UDP=$udpR; Both=$udpR; Mode='udp'; TcpRange=$tcpR; UdpRange=$udpR } }
+        default { return @{ TCP='12';  UDP='12';  Both='12';  Mode='off'; TcpRange=$tcpR; UdpRange=$udpR } }
     }
 }
+function Get-GameFilter { Read-GameFilterAt $script:Root }
 
-# Стратегией считается только .bat, внутри которого реально запускается winws.exe.
+# Пишем режим, сохраняя свои диапазоны портов, если их задали в service.bat 2.0 (tcp=… / udp=…)
+function Write-GameFilterModeAt([string]$root, [string]$mode) {
+    $f = Join-Path $root 'utils\game_filter.enabled'
+    $keep = @()
+    if (Test-Path -LiteralPath $f) { $keep = @(Get-Content -LiteralPath $f | Where-Object { $_ -match '^(?i)\s*(tcp|udp)\s*=\s*\d' }) }
+    if ($mode -eq 'off') {
+        if ($keep.Count) { Set-Content -LiteralPath $f -Value (@('mode=disabled') + $keep) -Encoding ASCII }
+        elseif ([IO.File]::Exists($f)) { [IO.File]::Delete($f) }
+        return
+    }
+    Set-Content -LiteralPath $f -Value (@("mode=$mode") + $keep) -Encoding ASCII
+}
+
+# utils\youtube_ws.enabled — режим «Youtube WS» из zapret 2.0: отдельный профиль для googlevideo.com (загрузка видео),
+# чинит прогрузку ценой скорости. Как в service.bat: файла нет — режим ws-disorder и файл создаётся.
+function Get-YoutubeWSModes {
+    [ordered]@{
+        'disabled'    = @{ Actions = ''; Extra = '' }
+        'ws-fake'     = @{ Actions = '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero'; Extra = '--blob=gz:0x00000000' }
+        'ws-disorder' = @{ Actions = '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'; Extra = '' }
+        'ws-disorder2'= @{ Actions = '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero'; Extra = '' }
+    }
+}
+function Get-YoutubeWSAt([string]$root, [bool]$create = $true) {
+    $modes = Get-YoutubeWSModes
+    $f = Join-Path $root 'utils\youtube_ws.enabled'
+    $want = 'ws-disorder'
+    if (Test-Path -LiteralPath $f) {
+        $want = 'disabled'
+        foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) { if (([string]$l).Trim() -match '^(?i)mode=([a-z][a-z0-9-]*)$') { $want = $Matches[1].ToLower() } }
+    } elseif ($create -and (Test-Path -LiteralPath (Join-Path $root 'utils'))) {
+        try { Set-Content -LiteralPath $f -Value 'mode=ws-disorder' -Encoding ASCII } catch {}
+    }
+    if (-not $modes.Contains($want)) { $want = 'disabled' }
+    if ($want -eq 'disabled') { return @{ Mode = 'disabled'; Options = ''; Profile = '' } }
+    $m = $modes[$want]
+    $lua = Join-Path $root 'lua\'
+    $opt = "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@`"$($lua)wssize-compensate.lua`" --lua-init=@`"$($lua)wssize-retry.lua`""
+    if ($m.Extra) { $opt += ' ' + $m.Extra }
+    $prof = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello $($m.Actions) --new"
+    return @{ Mode = $want; Options = $opt; Profile = $prof }
+}
+
+# Какая программа у стратегии — по тексту самого .bat: после обновления 1.x -> 2.0 в bin остаются оба exe
+function Get-BatEngine([string[]]$lines) {
+    foreach ($l in $lines) { if ($l -match '(?i)\b(winws2?)\.exe') { return $Matches[1].ToLower() + '.exe' } }
+    return $null
+}
+
+# Стратегией считается только .bat, внутри которого реально запускается winws.exe (1.x) или winws2.exe (2.0).
 # Иначе в список попадает наш собственный лаунчер "Zapret GUI.bat", лежащий в той же папке.
 function Get-StrategyFiles {
     Get-ChildItem -LiteralPath $script:Root -Filter '*.bat' |
         Where-Object { $_.Name -notlike 'service*' } |
         Where-Object {
-            try { [bool](Select-String -LiteralPath $_.FullName -SimpleMatch 'winws.exe' -Quiet -ErrorAction Stop) }
+            try { [bool](Select-String -LiteralPath $_.FullName -Pattern '(?i)\bwinws2?\.exe' -Quiet -ErrorAction Stop) }
             catch { $false }
         } |
         Sort-Object { [regex]::Replace($_.Name, '\d+', { $args[0].Value.PadLeft(8, '0') }) }
@@ -408,8 +478,9 @@ function Test-ExcludePorts([string]$text) {
     if ($norm.Count -gt 30) { return @{ ok = $false; err = 'Не больше 30 портов или диапазонов' } }
     return @{ ok = $true; ports = ($norm -join ',') }
 }
-function Get-ExcludePorts {
-    $f = Join-Path $script:Utils 'exclude.ports'
+function Get-ExcludePorts { Read-ExcludePortsAt $script:Root }
+function Read-ExcludePortsAt([string]$root) {
+    $f = Join-Path $root 'utils\exclude.ports'
     try {
         if (Test-Path -LiteralPath $f) {
             $p = [string](Get-Content -LiteralPath $f -TotalCount 1 -ErrorAction Stop)
@@ -443,46 +514,53 @@ function Remove-BatCarets([string]$s) {
     return $sb.ToString()
 }
 
-function Get-StrategyArgs([string]$batFile) {
-    $lines = Get-Content -LiteralPath $batFile
-    $cmd = $null
-    $capture = $false
+# Собирает строку запуска службы из .bat стратегии. Один код для окна и для фонового обновления zapret.
+# 2.0: между строками с ^ стоят пустые строки (cmd их пропускает — пропускаем и мы), новые переменные %LUA%,
+# %YoutubeWSOptions%, %YoutubeWSProfile%, и служба запускается с --chdir (как в service.bat 2.0): blobs.lua
+# ищет свои .bin относительно текущей папки, а служба Windows стартует в System32.
+function Build-ZapretCommandAt([string]$root, [string]$batFile) {
+    $lines = @(Get-Content -LiteralPath $batFile)
+    $exe = Get-BatEngine $lines
+    if (-not $exe) { throw "В файле не найден запуск winws: $batFile" }
+    $cmd = $null; $capture = $false
     foreach ($line in $lines) {
-        if (-not $capture -and $line -match 'winws\.exe') { $capture = $true }
-        if ($capture) {
-            $t = $line.Trim()
-            $cont = $t.EndsWith('^')
-            if ($cont) { $t = $t.Substring(0, $t.Length - 1).Trim() }
-            if ($cmd) { $cmd = "$cmd $t" } else { $cmd = $t }
-            if (-not $cont) { break }
-        }
+        if (-not $capture -and $line -match '(?i)\bwinws2?\.exe') { $capture = $true }
+        if (-not $capture) { continue }
+        $t = $line.Trim()
+        if ($t -eq '') { continue }                       # пустая строка внутри продолжения (2.0)
+        $cont = $t.EndsWith('^')
+        if ($cont) { $t = $t.Substring(0, $t.Length - 1).Trim() }
+        if ($t) { if ($cmd) { $cmd = "$cmd $t" } else { $cmd = $t } }
+        if (-not $cont) { break }
     }
-    if (-not $cmd) { throw "В файле не найден запуск winws.exe: $batFile" }
-    $marker = 'winws.exe"'
-    $idx = $cmd.IndexOf($marker)
-    if ($idx -lt 0) { throw "Не удалось выделить аргументы winws в: $batFile" }
-    $argStr = Remove-BatCarets ($cmd.Substring($idx + $marker.Length).Trim())
-    $gf = Get-GameFilter
-    $gTcp = $gf.TCP
-    $gUdp = $gf.UDP; $gBoth = $gf.Both
-    $exP = Get-ExcludePorts
+    $m = [regex]::Match($cmd, '(?i)winws2?\.exe"')
+    if (-not $m.Success) { throw "Не удалось выделить аргументы winws в: $batFile" }
+    $argStr = Remove-BatCarets ($cmd.Substring($m.Index + $m.Length).Trim())
+    $gf = Read-GameFilterAt $root
+    $gTcp = $gf.TCP; $gUdp = $gf.UDP; $gBoth = $gf.Both
+    $exP = Read-ExcludePortsAt $root
     if ($exP) {
         $gTcp  = Remove-PortsFromRange $gTcp  $exP
         $gUdp  = Remove-PortsFromRange $gUdp  $exP
         $gBoth = Remove-PortsFromRange $gBoth $exP
     }
-    $argStr = $argStr.Replace('%GameFilterTCP%', $gTcp)
-    $argStr = $argStr.Replace('%GameFilterUDP%', $gUdp)
-    $argStr = $argStr.Replace('%GameFilter%',    $gBoth)
-    $argStr = $argStr.Replace('%BIN%',   $script:Bin)
-    $argStr = $argStr.Replace('%LISTS%', $script:Lists)
-    return $argStr
+    $bin = Join-Path $root 'bin\'; $lists = Join-Path $root 'lists\'; $lua = Join-Path $root 'lua\'
+    $ws = @{ Options = ''; Profile = '' }
+    if ($argStr -match '%YoutubeWS') { $ws = Get-YoutubeWSAt $root $true }
+    $argStr = $argStr.Replace('%GameFilterTCP%', $gTcp).Replace('%GameFilterUDP%', $gUdp).Replace('%GameFilter%', $gBoth)
+    $argStr = $argStr.Replace('%YoutubeWSOptions%', $ws.Options).Replace('%YoutubeWSProfile%', $ws.Profile)
+    $argStr = $argStr.Replace('%BIN%', $bin).Replace('%LISTS%', $lists).Replace('%LUA%', $lua)
+    $argStr = ($argStr -replace '\s{2,}', ' ').Trim()
+    if ($exe -eq 'winws2.exe') { $argStr = '--chdir ' + $argStr }
+    return @{ Exe = $exe; Args = $argStr; BinPath = ('"{0}{1}" {2}' -f $bin, $exe, $argStr) }
 }
+
+function Get-StrategyArgs([string]$batFile) { (Build-ZapretCommandAt $script:Root $batFile).Args }
 
 function Get-StrategyBinPath([string]$strategyName) {
     $bat = Join-Path $script:Root ($strategyName + '.bat')
     if (-not (Test-Path -LiteralPath $bat)) { throw "Файл стратегии не найден: $bat" }
-    return ('"{0}winws.exe" {1}' -f $script:Bin, (Get-StrategyArgs $bat))
+    return (Build-ZapretCommandAt $script:Root $bat).BinPath
 }
 
 function Ensure-UserLists {
@@ -513,27 +591,19 @@ function Test-Faceit { Test-Path (Join-Path $script:Utils 'faceit.enabled') }
 
 function Set-Faceit([bool]$on) {
     $faceitFlag = Join-Path $script:Utils 'faceit.enabled'
-    $gameFlag   = Join-Path $script:Utils 'game_filter.enabled'
     $gameIpset  = Join-Path $script:Lists 'ipset-game.txt'
     if ($on) {
         Set-Content -LiteralPath $faceitFlag -Value 'enabled' -Encoding ASCII
-        Set-Content -LiteralPath $gameFlag   -Value 'all'     -Encoding ASCII
+        Write-GameFilterModeAt $script:Root 'all'
         Set-Content -LiteralPath $gameIpset  -Value '0.0.0.0/0' -Encoding ASCII
     } else {
         if ([IO.File]::Exists($faceitFlag)) { [IO.File]::Delete($faceitFlag) }
-        if ([IO.File]::Exists($gameFlag))   { [IO.File]::Delete($gameFlag) }
+        Write-GameFilterModeAt $script:Root 'off'
         Set-Content -LiteralPath $gameIpset  -Value '203.0.113.113/32' -Encoding ASCII
     }
 }
 
-function Set-GameFilterMode([string]$mode) {
-    $gameFlag = Join-Path $script:Utils 'game_filter.enabled'
-    if ($mode -eq 'off') {
-        if ([IO.File]::Exists($gameFlag)) { [IO.File]::Delete($gameFlag) }
-    } else {
-        Set-Content -LiteralPath $gameFlag -Value $mode -Encoding ASCII
-    }
-}
+function Set-GameFilterMode([string]$mode) { Write-GameFilterModeAt $script:Root $mode }
 
 # IPSet-статус с кэшем: раньше читали весь файл (543 КБ / 32k строк) каждые 3 сек
 $script:IpsetCache = @{ stamp = $null; value = 'any' }
@@ -689,7 +759,7 @@ function Test-TlsMany([string[]]$domains, [int]$timeoutMs = 7000) {
 function Remove-ZapretSvc {
     & sc.exe stop zapret   2>&1 | Out-Null
     & sc.exe delete zapret 2>&1 | Out-Null
-    Get-Process -Name winws -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     foreach ($wd in 'WinDivert','WinDivert14') {
         if (Get-Service -Name $wd -ErrorAction SilentlyContinue) {
             & sc.exe stop $wd   2>&1 | Out-Null
@@ -720,7 +790,7 @@ function Get-ZapretLeftovers {
     $left = @()
     if (Get-Service -Name zapret -ErrorAction SilentlyContinue) { $left += 'служба zapret' }
     foreach ($wd in 'WinDivert','WinDivert14') { if (Get-Service -Name $wd -ErrorAction SilentlyContinue) { $left += "драйвер $wd" } }
-    if (Get-Process -Name winws -ErrorAction SilentlyContinue) { $left += 'процесс winws.exe' }
+    if (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue) { $left += 'процесс winws.exe' }
     return ,$left
 }
 
@@ -752,8 +822,8 @@ function Apply-CustomizationsBg([string]$targetRoot) {
     Get-ChildItem -LiteralPath $targetRoot -Filter 'general*.bat' -ErrorAction SilentlyContinue | ForEach-Object {
         $raw = Get-Content -LiteralPath $_.FullName -Raw
         $orig = $raw
-        $raw = $raw -replace '(--filter-tcp=%GameFilterTCP%) --ipset="%LISTS%ipset-all\.txt"', '$1 --ipset="%LISTS%ipset-game.txt"'
-        $raw = $raw -replace '(--filter-udp=%GameFilterUDP%) --ipset="%LISTS%ipset-all\.txt"', '$1 --ipset="%LISTS%ipset-game.txt"'
+        # 1.x: правило в одну строку. 2.0: «--filter-udp=%GameFilterUDP% ^», затем «--ipset="…ipset-all.txt" ^» на следующей
+        $raw = $raw -replace '(--filter-(?:tcp|udp)=%GameFilter(?:TCP|UDP)%(?:[ \t]*\^?[ \t]*\r?\n)?[ \t]*)--ipset="%LISTS%ipset-all\.txt"', '$1--ipset="%LISTS%ipset-game.txt"'
         if ($raw -ne $orig) { [System.IO.File]::WriteAllText($_.FullName, $raw, $enc); $changed++ }
     }
     return $changed
@@ -788,6 +858,10 @@ function Install-ZapretSvc([string]$binPath, [string]$name) {
 
 $script:BgPrelude += "`nfunction Remove-PortsFromRange {`n" + ${function:Remove-PortsFromRange}.ToString() + "`n}`n"
 $script:BgPrelude += "`nfunction Remove-BatCarets {`n" + ${function:Remove-BatCarets}.ToString() + "`n}`n"
+# сборка строки запуска службы — тот же код, что в окне (zapret 1.x и 2.0)
+foreach ($fn in 'Test-ExcludePorts', 'Read-ExcludePortsAt', 'Read-GameFilterAt', 'Get-YoutubeWSModes', 'Get-YoutubeWSAt', 'Get-BatEngine', 'Build-ZapretCommandAt') {
+    $script:BgPrelude += "`nfunction $fn {`n" + (Get-Item "function:$fn").ScriptBlock.ToString() + "`n}`n"
+}
 
 function Start-Bg {
     param(
@@ -1469,6 +1543,22 @@ $xaml = @'
                         <ComboBoxItem Content="Только UDP"/>
                       </ComboBox>
                     </Grid>
+                    <StackPanel x:Name="PnlYtws" Visibility="Collapsed">
+                      <Rectangle Style="{StaticResource Hair}"/>
+                      <Grid Margin="0,14,0,14">
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,210,0">
+                          <TextBlock Text="YouTube WS" FontSize="14.5" FontWeight="Medium"/>
+                          <TextBlock Text="Режим zapret 2.0 для загрузки видео YouTube: чаще чинит прогрузку, но может снизить скорость" Foreground="{StaticResource TextMid}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ComboBox x:Name="CmbYtws" Width="190" Height="38" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                  ToolTip="Отдельный профиль для googlevideo.com. По умолчанию ws-disorder. Если видео грузится плохо — попробуй другой режим; если стало медленно — выключи.">
+                          <ComboBoxItem Content="Выключен"/>
+                          <ComboBoxItem Content="ws-fake"/>
+                          <ComboBoxItem Content="ws-disorder (стандарт)"/>
+                          <ComboBoxItem Content="ws-disorder2"/>
+                        </ComboBox>
+                      </Grid>
+                    </StackPanel>
                     <Rectangle Style="{StaticResource Hair}"/>
                     <Grid Margin="0,14,0,14">
                       <StackPanel VerticalAlignment="Center">
@@ -1787,7 +1877,7 @@ $win = [Windows.Markup.XamlReader]::Load($reader)
 $ui = @{}
 foreach ($n in @('TitleBar','BtnMin','BtnClose','TxtRoot','PillService','DotService','TxtService','TglService','TxtStrategy',
                  'CmbStrategy','BtnInstall','BtnRemove','TxtWarn',
-                 'DotWinws','TxtWinws','DotDivert','TxtDivert','TglFaceit','CmbGame','TxtIpset','BtnIpsetUpdate','TglUpd',
+                 'DotWinws','TxtWinws','DotDivert','TxtDivert','TglFaceit','CmbGame','PnlYtws','CmbYtws','TxtIpset','BtnIpsetUpdate','TglUpd',
                  'TxtExPorts','BtnExRustDesk','BtnExAnyDesk','BtnExTeamViewer','TxtExHint',
                  'BtnRunTests','TestList','BtnAutoPick',
                  'TxtExclude','BtnSaveExclude','TxtGeneral','BtnSaveGeneral',
@@ -2092,10 +2182,21 @@ function Update-Status {
             $ui.TxtStrategy.Inlines.Add((New-Object System.Windows.Documents.Run 'Стратегия не выбрана — установи службу'))
         }
 
-        if (Get-Process -Name winws -ErrorAction SilentlyContinue) {
-            $ui.DotWinws.Fill = $BrGreen; $ui.TxtWinws.Text = 'winws.exe запущен'
+        $engProc = @(Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue)
+        $engName = if (Test-Path -LiteralPath (Join-Path $script:Bin 'winws2.exe')) { 'winws2.exe' } else { 'winws.exe' }
+        if ($engProc.Count) {
+            $ui.DotWinws.Fill = $BrGreen; $ui.TxtWinws.Text = $engProc[0].ProcessName + '.exe запущен'
         } else {
-            $ui.DotWinws.Fill = $BrGray; $ui.TxtWinws.Text = 'winws.exe не запущен'
+            $ui.DotWinws.Fill = $BrGray; $ui.TxtWinws.Text = "$engName не запущен"
+        }
+
+        # YouTube WS есть только в zapret 2.0
+        $isV2 = ($engName -eq 'winws2.exe')
+        $ui.PnlYtws.Visibility = if ($isV2) { 'Visible' } else { 'Collapsed' }
+        if ($isV2 -and -not $ui.CmbYtws.IsDropDownOpen) {
+            $wsMode = (Get-YoutubeWSAt $script:Root $false).Mode
+            $wsIdx = switch ($wsMode) { 'ws-fake' {1} 'ws-disorder' {2} 'ws-disorder2' {3} default {0} }
+            if ($ui.CmbYtws.SelectedIndex -ne $wsIdx) { $ui.CmbYtws.SelectedIndex = $wsIdx }
         }
 
         $wd = Get-Service -Name WinDivert -ErrorAction SilentlyContinue
@@ -2235,7 +2336,7 @@ try {
     if ($CTX.start) { Start-Service -Name zapret -ErrorAction Stop; BgLog 'Служба запущена' }
     else {
         Stop-Service -Name zapret -Force -ErrorAction Stop
-        Get-Process -Name winws -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         BgLog 'Служба остановлена'
     }
     @{ ok = $true }
@@ -2336,6 +2437,15 @@ $ui.CmbGame.Add_SelectionChanged({
     Set-GameFilterMode $mode
     Log "Game Filter: $mode"
     Offer-Reinstall 'Game Filter изменён.'
+})
+
+$ui.CmbYtws.Add_SelectionChanged({
+    if ($script:updating) { return }
+    $mode = switch ($ui.CmbYtws.SelectedIndex) { 1 {'ws-fake'} 2 {'ws-disorder'} 3 {'ws-disorder2'} default {'disabled'} }
+    if ($mode -eq (Get-YoutubeWSAt $script:Root $false).Mode) { return }
+    Set-Content -LiteralPath (Join-Path $script:Utils 'youtube_ws.enabled') -Value "mode=$mode" -Encoding ASCII
+    Log "YouTube WS: $mode"
+    Offer-Reinstall 'Режим YouTube WS изменён.'
 })
 
 $ui.TglUpd.Add_Click({
@@ -2466,7 +2576,7 @@ BgLog ("Проверка: доступно {0} из {1}" -f $ok, $total)
 
 $ui.BtnRunTests.Add_Click({
     # без запущенного обхода проверка покажет голую блокировку — предупреждаем, чтобы не пугать
-    if (-not (Get-Process -Name winws -ErrorAction SilentlyContinue)) {
+    if (-not (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue)) {
         Show-Confirm 'Обход сейчас не запущен' 'Проверка покажет, что открывается без обхода — скорее всего, ничего. Запусти службу на вкладке «Управление» или проверь как есть.' 'Проверить как есть' $false { Start-AccessTests } $null
         return
     }
@@ -2579,7 +2689,7 @@ $bfe = Get-Service -Name BFE -ErrorAction SilentlyContinue
 if ($bfe -and $bfe.Status -eq 'Running') { BgDiag 'OK' 'Base Filtering Engine работает' }
 else { BgDiag 'X' 'Base Filtering Engine НЕ работает — без него zapret не работает!' }
 
-if (Get-Process -Name winws -ErrorAction SilentlyContinue) { BgDiag 'OK' 'winws.exe запущен' }
+if (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue) { BgDiag 'OK' 'winws.exe запущен' }
 else { BgDiag '!' 'winws.exe не запущен (обход не активен)' }
 
 if ($svc -and $svc.Status -ne 'Running') {
@@ -2631,7 +2741,7 @@ if ($conf.Count) { BgDiag 'X' ("Конфликтующие обходы: " + ($c
 else { BgDiag 'OK' 'Других DPI-обходов не найдено' }
 
 $wd = Get-Service -Name WinDivert -ErrorAction SilentlyContinue
-if ($wd -and $wd.Status -eq 'Running' -and -not (Get-Process -Name winws -ErrorAction SilentlyContinue)) {
+if ($wd -and $wd.Status -eq 'Running' -and -not (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue)) {
     BgDiag '!' 'WinDivert работает без winws.exe — нажми "Удалить WinDivert"'
 }
 
@@ -2664,7 +2774,7 @@ $ui.BtnReport.Add_Click({
     [void]$sb.AppendLine("Служба: $(if ($svc) { $svc.Status } else { 'не установлена' })")
     [void]$sb.AppendLine("Стратегия: $(Get-CurrentStrategy)")
     [void]$sb.AppendLine("FACEIT: $(if (Test-Faceit) { 'вкл' } else { 'выкл' })   Не трогать порты: $(Get-ExcludeText)   GameFilter: $((Get-GameFilter).Mode)   IPSet: $(Get-IpsetStatus)")
-    [void]$sb.AppendLine("winws.exe: $(if (Get-Process -Name winws -ErrorAction SilentlyContinue) { 'запущен' } else { 'не запущен' })")
+    [void]$sb.AppendLine("winws.exe: $(if (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue) { 'запущен' } else { 'не запущен' })")
     [void]$sb.AppendLine("Проверка доступа: $script:LastTestSummary")
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('--- Диагностика ---')
@@ -2691,7 +2801,7 @@ $ui.BtnReport.Add_Click({
 })
 
 $ui.BtnKillWinws.Add_Click({
-    Get-Process -Name winws -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Log 'winws.exe остановлен (служба может перезапустить его — останови службу, если нужно)'
     Update-Status
 })
@@ -2949,10 +3059,10 @@ try {
     $ex = Join-Path $tmp 'ex'
     Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
     $newRoot = Get-ChildItem -LiteralPath $ex -Directory -ErrorAction SilentlyContinue |
-               Where-Object { Test-Path (Join-Path $_.FullName 'bin\winws.exe') } |
+               Where-Object { (Test-Path (Join-Path $_.FullName 'bin\winws.exe')) -or (Test-Path (Join-Path $_.FullName 'bin\winws2.exe')) } |
                Select-Object -First 1 -ExpandProperty FullName
     if (-not $newRoot) {
-        if (Test-Path (Join-Path $ex 'bin\winws.exe')) { $newRoot = $ex } else { throw 'В архиве не найден bin\winws.exe' }
+        if ((Test-Path (Join-Path $ex 'bin\winws.exe')) -or (Test-Path (Join-Path $ex 'bin\winws2.exe'))) { $newRoot = $ex } else { throw 'В архиве не найден bin\winws.exe / winws2.exe' }
     }
 
     BgBusy 'Применяю наши доработки...'
@@ -2963,7 +3073,7 @@ try {
     $preserve = @(
         'lists\list-exclude-user.txt', 'lists\list-general-user.txt', 'lists\ipset-game.txt',
         'lists\ipset-exclude-user.txt', 'utils\faceit.enabled', 'utils\game_filter.enabled', 'utils\check_updates.enabled',
-        'utils\exclude.ports'
+        'utils\exclude.ports', 'utils\youtube_ws.enabled'
     )
     foreach ($relPath in $preserve) {
         $s = Join-Path $CTX.root $relPath
@@ -2993,46 +3103,22 @@ try {
     robocopy $newRoot $CTX.root /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 2>$null | Out-Null
     if ($LASTEXITCODE -ge 8) { throw ("Ошибка копирования файлов (robocopy " + $LASTEXITCODE + ")") }
     BgLog ("Резервная копия: " + $bak)
+    # Копирование идёт поверх: стратегии старой версии, которых нет в новой, остались бы в списке
+    # (при переходе 1.x -> 2.0 они ещё и на старом движке). Убираем — они есть в резервной копии.
+    $stale = @(Get-ChildItem -LiteralPath $CTX.root -Filter 'general*.bat' -ErrorAction SilentlyContinue |
+               Where-Object { -not (Test-Path -LiteralPath (Join-Path $newRoot $_.Name)) })
+    foreach ($s in $stale) { try { Remove-Item -LiteralPath $s.FullName -Force } catch {} }
+    if ($stale.Count) { BgLog ("Убраны стратегии, которых нет в новой версии: " + (($stale | ForEach-Object { $_.BaseName }) -join ', ')) }
+    if ($CTX.strategy -and -not (Test-Path -LiteralPath (Join-Path $CTX.root ($CTX.strategy + '.bat')))) {
+        BgLog ("Стратегии «" + $CTX.strategy + "» в новой версии нет — выбери другую и нажми «Установить службу»")
+    }
 
     if ($CTX.strategy) {
         BgBusy ('Переустанавливаю службу: ' + $CTX.strategy)
         $bat = Join-Path $CTX.root ($CTX.strategy + '.bat')
         if (Test-Path -LiteralPath $bat) {
-            # строку запуска пересобираем уже из ОБНОВЛЁННОГО .bat
-            $lines = Get-Content -LiteralPath $bat
-            $cmd = $null; $cap = $false
-            foreach ($line in $lines) {
-                if (-not $cap -and $line -match 'winws\.exe') { $cap = $true }
-                if ($cap) {
-                    $t = $line.Trim()
-                    $cont = $t.EndsWith('^')
-                    if ($cont) { $t = $t.Substring(0, $t.Length - 1).Trim() }
-                    if ($cmd) { $cmd = "$cmd $t" } else { $cmd = $t }
-                    if (-not $cont) { break }
-                }
-            }
-            $marker = 'winws.exe"'
-            $argStr = Remove-BatCarets ($cmd.Substring($cmd.IndexOf($marker) + $marker.Length).Trim())
-            $gfFile = Join-Path $CTX.root 'utils\game_filter.enabled'
-            $gTcp = '12'; $gUdp = '12'; $gBoth = '12'
-            if (Test-Path $gfFile) {
-                $mode = (Get-Content -LiteralPath $gfFile -TotalCount 1)
-                if ($mode) { $mode = $mode.Trim().ToLower() }
-                if ($mode -eq 'all') { $gTcp = '1024-65535'; $gUdp = '1024-65535' }
-                elseif ($mode -eq 'tcp') { $gTcp = '1024-65535' }
-                else { $gUdp = '1024-65535' }
-                $gBoth = '1024-65535'
-            }
-            $exF = Join-Path $CTX.root 'utils\exclude.ports'
-            if (Test-Path $exF) {
-                $exP = ([string](Get-Content -LiteralPath $exF -TotalCount 1)).Trim()
-                if ($exP -match '^\d+(-\d+)?(,\d+(-\d+)?)*$') {
-                    $gTcp = Remove-PortsFromRange $gTcp $exP; $gUdp = Remove-PortsFromRange $gUdp $exP; $gBoth = Remove-PortsFromRange $gBoth $exP
-                }
-            }
-            $argStr = $argStr.Replace('%GameFilterTCP%', $gTcp).Replace('%GameFilterUDP%', $gUdp).Replace('%GameFilter%', $gBoth)
-            $argStr = $argStr.Replace('%BIN%', (Join-Path $CTX.root 'bin\')).Replace('%LISTS%', (Join-Path $CTX.root 'lists\'))
-            $binPath = ('"{0}" {1}' -f (Join-Path $CTX.root 'bin\winws.exe'), $argStr)
+            # строку запуска пересобираем уже из ОБНОВЛЁННОГО .bat — той же функцией, что и окно
+            $binPath = (Build-ZapretCommandAt $CTX.root $bat).BinPath
             $r = Install-ZapretSvc $binPath $CTX.strategy
             if (-not $r.ok) { BgLog ('Служба не стартовала: ' + $r.err) }
         }
@@ -3398,7 +3484,7 @@ function Start-ConnMonitor {
         events = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
         started = (Get-Date); ended = $null; autostop = $false; err = ''
         ctx = @{
-            zapret   = $(if (Get-Process -Name winws -ErrorAction SilentlyContinue) { 'работал' } elseif ($svc) { "НЕ работал (служба: $($svc.Status))" } else { 'НЕ работал (служба не установлена)' })
+            zapret   = $(if (Get-Process -Name winws, winws2 -ErrorAction SilentlyContinue) { 'работал' } elseif ($svc) { "НЕ работал (служба: $($svc.Status))" } else { 'НЕ работал (служба не установлена)' })
             strategy = $(if (Get-CurrentStrategy) { Get-CurrentStrategy } else { '—' })
             faceit   = $(if (Test-Faceit) { 'вкл' } else { 'выкл' })
             exclude  = (Get-ExcludeText)

@@ -10,6 +10,7 @@
 #  1.2: кнопка «Проверить обновления» — сам качает L2-Helper.zip из релиза (через API, без кэша CDN)
 #       и подменяет себя, без копии рядом
 #  1.3: ловит и лаунчер/античит проекта (Active Launcher и т.п.) — любую программу из папки игры
+#  1.4: находит zapret 2.0 (bin\winws2.exe); список исключений ipset-exclude-user.txt в 2.0 тот же
 # ============================================================
 param(
     [switch]$TestUI,
@@ -18,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Version = '1.3.0'
+$script:Version = '1.4.0'
 # Через API: прямая ссылка latest/download кэшируется GitHub'ом и минутами отдаёт старый архив,
 # а у ссылки на ассет по id после каждой загрузки новый адрес. L2H_UPD_URL — прямой адрес архива (для тестов).
 $script:UpdApi = 'https://api.github.com/repos/MassimoUniverse/zapret-control/releases/latest'
@@ -58,7 +59,7 @@ function Find-ZapretRoot {
     $candidates = @()
     try {
         $img = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -ErrorAction Stop).ImagePath
-        if ($img -match '"?([^"]*?winws\.exe)') { $candidates += (Split-Path (Split-Path $Matches[1] -Parent) -Parent) }
+        if ($img -match '"?([^"]*?winws2?\.exe)') { $candidates += (Split-Path (Split-Path $Matches[1] -Parent) -Parent) }
     } catch {}
     $bases = @($script:AppDir, (Join-Path $script:AppDir 'Zapret Control'), (Split-Path -Parent $script:AppDir), 'C:\Zapret Control', 'C:\')
     $candidates += $script:AppDir
@@ -68,7 +69,8 @@ function Find-ZapretRoot {
                 Sort-Object Name -Descending | ForEach-Object { $candidates += $_.FullName }
         } catch {}
     }
-    foreach ($c in $candidates) { if ($c -and (Test-Path (Join-Path $c 'bin\winws.exe'))) { return $c } }
+    # zapret 1.x — bin\winws.exe, 2.0 — bin\winws2.exe
+    foreach ($c in $candidates) { if ($c -and ((Test-Path (Join-Path $c 'bin\winws.exe')) -or (Test-Path (Join-Path $c 'bin\winws2.exe')))) { return $c } }
     return $null
 }
 
