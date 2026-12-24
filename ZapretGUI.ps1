@@ -25,7 +25,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.12.0'
+$script:AppVersion = '1.12.1'
 $script:SelfPath   = $PSCommandPath
 $script:AppRepoApi = 'https://api.github.com/repos/MassimoUniverse/zapret-control/releases/latest'
 $script:AppRepoUrl = 'https://github.com/MassimoUniverse/zapret-control'
@@ -694,66 +694,96 @@ function BgTest([string]$key, [string]$label, [string]$state, [string]$note) {
 }
 function BgStopped { return [bool]$CANCEL.stop }
 
-# ВАЖНО: не передавать сюда PowerShell-callback проверки сертификата —
-# в фоновом потоке у скриптблока нет runspace и ЛЮБОЙ домен помечается недоступным.
-function Test-TlsDomain([string]$domain, [int]$timeoutMs = 6000) {
-    $tcp = $null; $ssl = $null
-    try {
-        $tcp = New-Object System.Net.Sockets.TcpClient
-        $tcp.ReceiveTimeout = $timeoutMs; $tcp.SendTimeout = $timeoutMs
-        $iar = $tcp.BeginConnect($domain, 443, $null, $null)
-        if (-not $iar.AsyncWaitHandle.WaitOne($timeoutMs, $false)) { return @{ ok=$false; why='нет ответа (таймаут)' } }
-        $tcp.EndConnect($iar)
-        $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false)
-        $ssl.ReadTimeout = $timeoutMs; $ssl.WriteTimeout = $timeoutMs
-        $task = $ssl.AuthenticateAsClientAsync($domain, $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
-        $done = $false
-        try { $done = $task.Wait($timeoutMs) } catch { return @{ ok=$false; why='соединение сброшено (похоже на DPI)' } }
-        if (-not $done) { return @{ ok=$false; why='TLS таймаут (похоже на блокировку)' } }
-        return @{ ok=$true; why='' }
-    } catch {
-        $m = $_.Exception.GetBaseException().Message
-        if ($m -match 'неизвест|not known|not be resolved') { return @{ ok=$false; why='домен не найден (DNS)' } }
-        return @{ ok=$false; why=(($m -split "`r?`n")[0]) }
-    } finally {
-        if ($ssl) { try { $ssl.Dispose() } catch {} }
-        if ($tcp) { try { $tcp.Close() } catch {} }
+# Протоколы как у браузера: TLS 1.3 есть в .NET 4.8 на Windows 11 / Server 2022, на Windows 10 остаётся 1.2
+function Get-TlsProtocols {
+    if ([Environment]::OSVersion.Version.Build -ge 20348 -and [Enum]::IsDefined([System.Security.Authentication.SslProtocols], 12288)) {
+        return [System.Security.Authentication.SslProtocols](12288 -bor 3072)
     }
+    return [System.Security.Authentication.SslProtocols]::Tls12
 }
 
-# Проверяет сразу несколько доменов параллельно, с общим дедлайном.
-# Возвращает, сколько из них прошли TLS-рукопожатие.
-function Test-TlsMany([string[]]$domains, [int]$timeoutMs = 7000) {
-    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
-    $items = @()
-    foreach ($d in $domains) {
-        $it = @{ domain = $d; tcp = (New-Object System.Net.Sockets.TcpClient); conn = $null; ssl = $null; auth = $null }
-        try { $it.conn = $it.tcp.ConnectAsync($d, 443) } catch {}
-        $items += $it
-    }
-    foreach ($it in $items) {
-        if (-not $it.conn) { continue }
-        $rem = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
-        if ($rem -gt 0) { try { [void]$it.conn.Wait($rem) } catch {} }
-    }
-    foreach ($it in $items) {
-        if (-not $it.conn -or $it.conn.Status -ne 'RanToCompletion') { continue }
-        try {
-            $it.ssl = New-Object System.Net.Security.SslStream($it.tcp.GetStream(), $false)
-            $it.auth = $it.ssl.AuthenticateAsClientAsync($it.domain, $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
-        } catch {}
-    }
-    $ok = 0
-    foreach ($it in $items) {
-        if ($it.auth) {
-            $rem = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
-            if ($rem -gt 0) { try { [void]$it.auth.Wait($rem) } catch {} }
-            if ($it.auth.Status -eq 'RanToCompletion') { $ok++ }
+# Пачка TLS-рукопожатий: старт с шагом 150 мс, у каждого свой срок $timeoutMs. Залпом нельзя: при десятке
+# одновременных соединений часть SYN теряется (до трети, даже к ya.ru), и рабочая стратегия выглядит битой. $jobs — @(@{ domain; ip }), результат — массив
+# 'ok' / 'tcp' (не соединился) / 'reset' (сброшено) / 'timeout' в том же порядке.
+# ВАЖНО: не передавать сюда PowerShell-callback проверки сертификата —
+# в фоновом потоке у скриптблока нет runspace и ЛЮБОЙ домен помечается недоступным.
+function Invoke-TlsBatch($jobs, [int]$timeoutMs) {
+    $proto = Get-TlsProtocols
+    $t0 = [DateTime]::UtcNow; $n = 0
+    $items = @(foreach ($j in $jobs) {
+        $it = @{ domain = $j.domain; tcp = (New-Object System.Net.Sockets.TcpClient); conn = $null; ssl = $null; auth = $null; st = ''
+                 ip = $j.ip; start = $t0.AddMilliseconds(150 * $n) }
+        $n++
+        $it
+    })
+    # опрашиваем все сразу: если ждать по очереди, одно зависшее соединение съедает время остальных
+    while ($true) {
+        $left = 0
+        foreach ($it in $items) {
+            if ($it.st) { continue }
+            $now = [DateTime]::UtcNow
+            if ($now -lt $it.start) { $left++; continue }
+            if (-not $it.conn) {
+                $it.start = $now
+                try { $it.conn = $it.tcp.ConnectAsync([System.Net.IPAddress]$it.ip, 443) } catch { $it.st = 'tcp'; continue }
+            }
+            if (($now - $it.start).TotalMilliseconds -ge $timeoutMs) { $it.st = if ($it.auth) { 'timeout' } else { 'tcp' }; continue }
+            if (-not $it.auth) {
+                if (-not $it.conn.IsCompleted) { $left++; continue }
+                if ($it.conn.Status -ne 'RanToCompletion') { $it.st = 'tcp'; continue }
+                try {
+                    $it.ssl = New-Object System.Net.Security.SslStream($it.tcp.GetStream(), $false)
+                    $it.auth = $it.ssl.AuthenticateAsClientAsync($it.domain, $null, $proto, $false)
+                } catch { $it.st = 'reset'; continue }
+            }
+            if (-not $it.auth.IsCompleted) { $left++; continue }
+            $it.st = if ($it.auth.Status -eq 'RanToCompletion') { 'ok' } else { 'reset' }
         }
+        if (-not $left) { break }
+        Start-Sleep -Milliseconds 15
+    }
+    $out = @(foreach ($it in $items) {
         if ($it.ssl) { try { $it.ssl.Dispose() } catch {} }
         try { $it.tcp.Close() } catch {}
+        $it.st
+    })
+    return ,$out
+}
+
+# Проверяет домены параллельно: прогрев, затем 3 попытки, засчитываем при 2 удачных.
+# Прогрев обязателен: «Youtube WS» из zapret 2.0 (wssize_first_retry) намеренно обрывает ПЕРВОЕ соединение
+# с каждым новым адресом googlevideo, браузер молча повторяет. Одна попытка сразу после установки службы
+# поэтому всегда проваливалась, и ни одна стратегия не набирала максимум. Адрес фиксируем: память — по IP.
+# Возвращает @{ pass = сколько доменов прошло; bad = @(@{ domain; why }) }.
+function Test-TlsMany([string[]]$domains, [int]$tryMs = 3000) {
+    $list = @(); $bad = @(); $pass = 0
+    foreach ($d in $domains) {
+        $ips = @()
+        try { $ips = @([System.Net.Dns]::GetHostAddresses($d) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString }) } catch {}
+        if ($ips.Count) { $list += @{ domain = $d; ips = $ips; ip = $ips[0] } } else { $bad += @{ domain = $d; why = 'домен не найден (DNS)' } }
     }
-    return $ok
+    if ($list.Count) {
+        $warm = Invoke-TlsBatch $list $tryMs
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($warm[$i] -eq 'tcp' -and $list[$i].ips.Count -gt 1) { $list[$i].ip = $list[$i].ips[1] } }
+        $r = Invoke-TlsBatch @($list + $list + $list) $tryMs
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            $mine = @($r[$i], $r[$i + $list.Count], $r[$i + 2 * $list.Count])
+            if (@($mine | Where-Object { $_ -eq 'ok' }).Count -ge 2) { $pass++; continue }
+            $why = switch (@($mine | Where-Object { $_ -ne 'ok' })[0]) {
+                'tcp'   { 'нет ответа (таймаут)' }
+                'reset' { 'соединение сброшено (похоже на DPI)' }
+                default { 'TLS таймаут (похоже на блокировку)' }
+            }
+            $bad += @{ domain = $list[$i].domain; why = $why }
+        }
+    }
+    return @{ pass = $pass; bad = $bad }
+}
+
+function Test-TlsDomain([string]$domain, [int]$tryMs = 3000) {
+    $r = Test-TlsMany @($domain) $tryMs
+    if ($r.pass -eq 1) { return @{ ok = $true; why = '' } }
+    return @{ ok = $false; why = $r.bad[0].why }
 }
 
 function Remove-ZapretSvc {
@@ -2552,9 +2582,9 @@ foreach ($t in $CTX.targets) {
     $total++
     BgTest $t.host $t.label 'run' ''
     BgBusy ("Проверяю: " + $t.host)
-    $r = Test-TlsDomain $t.host 6000
+    $r = Test-TlsDomain $t.host 3000
     if ($r.ok) { $ok++; BgTest $t.host $t.label 'ok' '' }
-    else       { BgTest $t.host $t.label 'fail' $r.why }
+    else       { BgTest $t.host $t.label 'fail' $r.why; BgLog ("  {0}: {1}" -f $t.host, $r.why) }
 }
 BgLog ("Проверка: доступно {0} из {1}" -f $ok, $total)
 @{ ok = $ok; total = $total }
@@ -2624,9 +2654,11 @@ foreach ($s in $CTX.strategies) {
     }
     Start-Sleep -Seconds 2
     if (BgStopped) { break }
-    $pass = Test-TlsMany $CTX.targets 7000
+    $chk = Test-TlsMany $CTX.targets 3000
+    $pass = $chk.pass
     $results += @{ name = $s.name; pass = $pass; started = $true; idx = $i }
-    BgLog ("  {0}: {1} из {2}" -f $s.name, $pass, $total)
+    $badTxt = if ($chk.bad.Count) { ' — не прошли: ' + (@($chk.bad | ForEach-Object { "$($_.domain) ($($_.why))" }) -join ', ') } else { '' }
+    BgLog ("  {0}: {1} из {2}{3}" -f $s.name, $pass, $total, $badTxt)
     if ($pass -ge $total) { BgTest $s.name '' 'ok' '' }
     elseif ($pass -gt 0) { BgTest $s.name '' 'fail' ("частично: $pass из $total") }
     else { BgTest $s.name '' 'fail' ("0 из $total") }
